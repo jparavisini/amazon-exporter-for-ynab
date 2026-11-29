@@ -29,10 +29,10 @@ export interface ChargeMatch {
   txn: YnabTransaction;
 }
 
-/** Append the order ID and cap at YNAB's memo length, truncating the body
- * (never the order ID) when over. */
-function withOrderId(body: string, orderId: string): string {
-  const suffix = ` [${orderId}]`;
+/** Append `tail` and the order ID and cap at YNAB's memo length. Only the
+ * body is truncated when over; the tail and the order ID always survive. */
+function withOrderId(body: string, orderId: string, tail = ''): string {
+  const suffix = `${tail} [${orderId}]`;
   const max = MEMO_MAX_LENGTH - suffix.length;
   if (body.length > max) {
     body = body.slice(0, max - 1) + '…';
@@ -69,10 +69,8 @@ export function buildRefundMemo(
         ? `Refund: ${priced[0].name}`
         : `Partial refund of $${order.total.toFixed(2)} order: ${names.join(', ')}`;
   }
-  if (originalCategory) {
-    body += ` → was: ${originalCategory}`;
-  }
-  return withOrderId(body, order.id);
+  // The category tail is what the nightly review reads, so truncation never cuts it.
+  return withOrderId(body, order.id, originalCategory ? ` → was: ${originalCategory}` : '');
 }
 
 /** Per-item splits for a charge, plus a tax/shipping remainder. Only when the

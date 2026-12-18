@@ -4,6 +4,8 @@
 import { load } from 'cheerio/slim';
 import {
   buildNextPageBody,
+  describePagingStop,
+  fetchAmazonCharges,
   parseInvoice,
   parseTransactionsPage,
 } from '../lib/amazon';
@@ -97,6 +99,108 @@ check(
 
 const lastPage$ = load('<html><body><form></form></body></html>');
 check('no next page on last page', buildNextPageBody(lastPage$) === null);
+
+// --- fetchAmazonCharges: paging stops ---
+
+/** One transactions page with a single charge on `date`; a next-page form
+ * when `next` is set, and no rows at all when `date` is null. */
+const pagingFixture = (date: string | null, next: boolean) => `
+<html><body><form method="post" action="/cpe/yourpayments/transactions">
+  <input type="hidden" name="ppw-widgetState" value="S" />
+  ${
+    date
+      ? `<div class="apx-transaction-date-container"><span>${date}</span></div>
+  <div class="apx-transactions-line-item-component-container">
+    <span>Visa ****1234</span><span>-$10.00</span><a href="#">Order #113-1111111-1111111</a>
+  </div>`
+      : ''
+  }
+  ${next ? '<input type="submit" name="ppw-widgetEvent:DefaultNextPageNavigationEvent:{}" value="" />' : ''}
+</form></body></html>`;
+
+/** Serve `pages` in order from a stubbed fetch, repeating the last one. */
+async function scanPages(pages: string[], limit = 50) {
+  const realFetch = globalThis.fetch;
+  let served = 0;
+  globalThis.fetch = async () =>
+    new Response(pages[Math.min(served++, pages.length - 1)], { status: 200 });
+  try {
+    return await fetchAmazonCharges({ sinceDate: '2026-06-01', limit });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+const noNext = await scanPages([
+  pagingFixture('June 28, 2026', true),
+  pagingFixture('June 20, 2026', false),
+]);
+check(
+  'no next page before sinceDate is reported on that page',
+  noNext.stop.reason === 'no-next-page' && noNext.stop.page === 2,
+  noNext.stop,
+);
+check(
+  'no next page captures that page html',
+  noNext.captures.length === 1 &&
+    noNext.captures[0].orderId === '(transactions page 2)' &&
+    noNext.captures[0].html.includes('June 20, 2026'),
+  noNext.captures,
+);
+check('charges before the stop are kept', noNext.charges.length === 2, noNext.charges);
+check(
+  'no next page is a warning',
+  !describePagingStop(noNext.stop).complete &&
+    describePagingStop(noNext.stop).text.startsWith(
+      'Stopped: no next page found on page 2',
+    ),
+  describePagingStop(noNext.stop),
+);
+
+const reached = await scanPages([
+  pagingFixture('June 28, 2026', true),
+  pagingFixture('May 20, 2026', true),
+]);
+check(
+  'reaching sinceDate is complete and captures nothing',
+  reached.stop.reason === 'reached-since-date' &&
+    reached.stop.page === 2 &&
+    reached.captures.length === 0 &&
+    describePagingStop(reached.stop).complete,
+  reached,
+);
+check('charges older than sinceDate are dropped', reached.charges.length === 1);
+
+const limited = await scanPages([pagingFixture('June 28, 2026', true)], 1);
+check(
+  'order limit is a warning',
+  limited.stop.reason === 'order-limit' &&
+    limited.stop.page === 1 &&
+    !describePagingStop(limited.stop).complete,
+  limited.stop,
+);
+
+const emptyLater = await scanPages([
+  pagingFixture('June 28, 2026', true),
+  pagingFixture(null, true),
+]);
+check(
+  'a later empty page stops paging and is captured',
+  emptyLater.stop.reason === 'empty-page' &&
+    emptyLater.stop.page === 2 &&
+    emptyLater.captures[0]?.orderId === '(transactions page 2)',
+  emptyLater,
+);
+
+const capped = await scanPages([pagingFixture('June 28, 2026', true)], 1000);
+check(
+  'page cap is a warning',
+  capped.stop.reason === 'page-cap' &&
+    capped.stop.page === 25 &&
+    capped.captures.length === 0 &&
+    !describePagingStop(capped.stop).complete,
+  capped.stop,
+);
 
 // --- parseInvoice: legacy print page ---
 

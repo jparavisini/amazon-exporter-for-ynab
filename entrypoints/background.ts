@@ -55,6 +55,7 @@ async function runScan(): Promise<void> {
     message: 'Starting scan…',
     proposals: [],
     counts: null,
+    pagingStop: null,
     debugCaptures: [],
   });
   try {
@@ -64,7 +65,7 @@ async function runScan(): Promise<void> {
       : new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
     const untilDate = settings.year ? `${settings.year}-12-31` : undefined;
 
-    const { charges, credits, captures } = await fetchAmazonCharges({
+    const { charges, credits, captures, stop } = await fetchAmazonCharges({
       sinceDate,
       untilDate,
       limit: settings.orderLimit,
@@ -167,6 +168,7 @@ async function runScan(): Promise<void> {
         digitalSkipped,
         invoicesUnparsed,
       },
+      pagingStop: stop,
       debugCaptures: [...captures, ...invoiceCaptures].slice(0, 3),
       scanDebug,
       lastScanAt: new Date().toISOString(),

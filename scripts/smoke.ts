@@ -328,6 +328,27 @@ check(
   ]) === null,
 );
 
+const otherOrder = txn(
+  'other', refundOrder.date, -67390, 'Amazon.com',
+  buildMemo(['Paper'], '111-0000000-0000000'), 'Office',
+);
+check(
+  'refund does not inherit the category of an explicitly different order',
+  findOriginalTransaction(refundOrder, [otherOrder]) === null,
+);
+check(
+  'skip a closer charge tagged with a different order ID',
+  findOriginalTransaction(refundOrder, [otherOrder, originalTxns[1]])?.id === 'o2',
+);
+check(
+  'an ordinary memo still allows an amount match',
+  findOriginalTransaction(refundOrder, [{ ...otherOrder, memo: 'Paper [office]' }])?.id === 'other',
+);
+check(
+  'a different digital order ID also excludes the charge',
+  findOriginalTransaction(refundOrder, [{ ...otherOrder, memo: 'Book [D01-0000000-0000000]' }]) === null,
+);
+
 // --- buildSplits ---
 
 const splits = buildSplits(refundOrder, 67.39);

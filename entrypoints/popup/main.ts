@@ -1,4 +1,8 @@
-import { AMAZON_LOGIN_URL, AMAZON_ORIGINS } from '@/lib/amazon';
+import {
+  AMAZON_LOGIN_URL,
+  AMAZON_ORIGINS,
+  describePagingStop,
+} from '@/lib/amazon';
 import {
   authorize,
   disconnect,
@@ -229,6 +233,16 @@ function renderSync(): HTMLElement {
     );
   }
 
+  if (state.pagingStop) {
+    const { text, complete } = describePagingStop(state.pagingStop);
+    children.push(
+      el('div', {
+        className: complete ? 'muted' : 'status warning',
+        textContent: text,
+      }),
+    );
+  }
+
   if (state.counts) {
     const { charges, credits, digitalSkipped, invoicesUnparsed } = state.counts;
     const parts = [`${charges} card charges found`];
@@ -246,6 +260,7 @@ function renderSync(): HTMLElement {
     exportBtn.addEventListener('click', () => {
       const payload = {
         captures: state.debugCaptures,
+        pagingStop: state.pagingStop,
         scanDebug: state.scanDebug,
       };
       const blob = new Blob([JSON.stringify(payload, null, 2)], {

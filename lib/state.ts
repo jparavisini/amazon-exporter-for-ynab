@@ -1,5 +1,10 @@
 import type { MatchProposal } from './matcher';
-import type { AmazonCharge, DebugCapture, ScanCounts } from './amazon';
+import type {
+  AmazonCharge,
+  DebugCapture,
+  PagingStop,
+  ScanCounts,
+} from './amazon';
 
 /** Snapshot of both sides of the matching input, for debug export. */
 export interface ScanDebug {
@@ -29,6 +34,7 @@ export interface SyncState {
   message: string;
   proposals: MatchProposal[];
   counts: ScanCounts | null;
+  pagingStop: PagingStop | null;
   appliedTxnIds: string[];
   lastScanAt: string | null;
   debugCaptures: DebugCapture[];
@@ -48,6 +54,7 @@ export const DEFAULT_STATE: SyncState = {
   message: '',
   proposals: [],
   counts: null,
+  pagingStop: null,
   appliedTxnIds: [],
   lastScanAt: null,
   debugCaptures: [],

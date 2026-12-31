@@ -220,6 +220,53 @@ export interface FetchChargesOptions {
   onProgress?: (message: string) => void;
 }
 
+/** Why paging through the transactions page stopped, and on which page. Only
+ * `reached-since-date` means the whole window was read; every other stop can
+ * leave older charges unscanned. */
+export interface PagingStop {
+  reason:
+    | 'reached-since-date'
+    | 'order-limit'
+    | 'no-next-page'
+    | 'empty-page'
+    | 'page-cap';
+  page: number;
+  sinceDate: string;
+}
+
+/** Popup text for a paging stop; `complete` is false when charges older than
+ * the last page read may have been missed. */
+export function describePagingStop({ reason, page, sinceDate }: PagingStop): {
+  text: string;
+  complete: boolean;
+} {
+  const pages = `${page} page${page === 1 ? '' : 's'}`;
+  switch (reason) {
+    case 'reached-since-date':
+      return { text: `Read back to ${sinceDate} (${pages}).`, complete: true };
+    case 'order-limit':
+      return {
+        text: `Stopped: hit the Max orders limit on page ${page}, before reaching ${sinceDate}. Raise Max orders to scan further back.`,
+        complete: false,
+      };
+    case 'no-next-page':
+      return {
+        text: `Stopped: no next page found on page ${page}, before reaching ${sinceDate}. Export the scan debug data; it includes that page.`,
+        complete: false,
+      };
+    case 'empty-page':
+      return {
+        text: `Stopped: page ${page} had no transactions, before reaching ${sinceDate}. Export the scan debug data; it includes that page.`,
+        complete: false,
+      };
+    case 'page-cap':
+      return {
+        text: `Stopped: read the ${MAX_TRANSACTION_PAGES}-page cap before reaching ${sinceDate}.`,
+        complete: false,
+      };
+  }
+}
+
 export async function fetchAmazonCharges({
   sinceDate,
   untilDate,
@@ -229,11 +276,26 @@ export async function fetchAmazonCharges({
   charges: AmazonCharge[];
   credits: AmazonCharge[];
   captures: DebugCapture[];
+  stop: PagingStop;
 }> {
   const all: AmazonCharge[] = [];
   const allCredits: AmazonCharge[] = [];
   const captures: DebugCapture[] = [];
   let postBody: string | null = null;
+  let stop: PagingStop = {
+    reason: 'page-cap',
+    page: MAX_TRANSACTION_PAGES,
+    sinceDate,
+  };
+  // Keep the markup of a page paging could not get past, for the debug export.
+  const capture = (fetched: FetchedPage, page: number) =>
+    captures.push({
+      orderId: `(transactions page ${page})`,
+      requestedUrl: TRANSACTIONS_URL,
+      finalUrl: fetched.finalUrl,
+      status: fetched.status,
+      html: fetched.text.slice(0, 500_000),
+    });
 
   for (let page = 1; page <= MAX_TRANSACTION_PAGES; page++) {
     onProgress?.(`Fetching Amazon transactions page ${page}…`);
@@ -251,14 +313,9 @@ export async function fetchAmazonCharges({
     validateSession($);
 
     const parsed = parseTransactionsPage($);
-    if (parsed.charges.length === 0 && parsed.credits.length === 0 && page === 1) {
-      captures.push({
-        orderId: '(transactions page)',
-        requestedUrl: TRANSACTIONS_URL,
-        finalUrl: fetched.finalUrl,
-        status: fetched.status,
-        html: fetched.text.slice(0, 500_000),
-      });
+    if (parsed.charges.length === 0 && parsed.credits.length === 0) {
+      capture(fetched, page);
+      stop = { reason: 'empty-page', page, sinceDate };
       break;
     }
     all.push(...parsed.charges);
@@ -267,16 +324,27 @@ export async function fetchAmazonCharges({
     const pastCutoff = [...parsed.charges, ...parsed.credits].some(
       (c) => c.date < sinceDate,
     );
-    if (pastCutoff || all.length >= limit) break;
+    if (pastCutoff) {
+      stop = { reason: 'reached-since-date', page, sinceDate };
+      break;
+    }
+    if (all.length >= limit) {
+      stop = { reason: 'order-limit', page, sinceDate };
+      break;
+    }
     postBody = buildNextPageBody($);
-    if (!postBody) break;
+    if (!postBody) {
+      capture(fetched, page);
+      stop = { reason: 'no-next-page', page, sinceDate };
+      break;
+    }
   }
 
   const inWindow = (c: AmazonCharge) =>
     c.date >= sinceDate && (!untilDate || c.date <= untilDate);
   const charges = all.filter(inWindow).slice(0, limit);
   const credits = allCredits.filter(inWindow);
-  return { charges, credits, captures };
+  return { charges, credits, captures, stop };
 }
 
 // --- Order invoice (item names for the memo) ---

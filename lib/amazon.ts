@@ -1,10 +1,12 @@
 import { load, type CheerioAPI } from 'cheerio/slim';
 
 const TRANSACTIONS_URL = 'https://www.amazon.com/cpe/yourpayments/transactions';
+const REDESIGNED_TRANSACTIONS_API =
+  'https://www.amazon.com/payments-portal/data/iris/live/v1/data/manage/get-transactions';
 const ORDER_DETAILS_URL = 'https://www.amazon.com/gp/css/summary/print.html';
 const FETCH_TIMEOUT_MS = 10_000;
 const DETAIL_CONCURRENCY = 4;
-const MAX_TRANSACTION_PAGES = 25;
+export const MAX_TRANSACTION_PAGES = 50;
 
 export const AMAZON_ORIGINS = [
   'https://www.amazon.com/*',
@@ -59,6 +61,16 @@ export interface DebugCapture {
   html: string;
 }
 
+/** A transaction row seen on Amazon's Transactions page that lacked a required
+ * field (date, amount, or order ID), recorded in scanDebug for diagnosis. */
+export interface SkippedTransactionRow {
+  page?: number;
+  date: string | null;
+  amount: string | null;
+  orderId: string | null;
+  sample: string;
+}
+
 interface FetchedPage {
   text: string;
   finalUrl: string;
@@ -101,22 +113,29 @@ function toIsoDate(longDate: string): string | null {
 
 // --- Transactions page ---
 
-/** Amazon serves two Transactions pages, chosen per account. The classic one
- * renders rows as markup; the redesigned one embeds them as JSON in
- * __NEXT_DATA__ and pages client-side, so only its first page is readable. */
-export function parseTransactionsPage($: CheerioAPI): {
+export interface ParsedTransactionsPage {
   charges: AmazonCharge[];
   credits: AmazonCharge[];
-} {
+  skipped: SkippedTransactionRow[];
+  /** Cursor for Amazon's redesigned Transactions API, present when another page exists */
+  nextCursor: string | null;
+  /** Trace ID embedded in __NEXT_DATA__ when present */
+  traceId: string | null;
+}
+
+/** Amazon serves two Transactions pages, chosen per account. The classic one
+ * renders rows as markup and pages via a widget form; the redesigned one embeds
+ * page 1 in __NEXT_DATA__ and pages via the get-transactions JSON endpoint. */
+export function parseTransactionsPage($: CheerioAPI): ParsedTransactionsPage {
   return $('.apx-transactions-line-item-component-container').length > 0
     ? parseTransactionsMarkup($)
-    : parseTransactionsJson($('script#__NEXT_DATA__').first().text() || '{}');
+    : parseTransactionsNextData($('script#__NEXT_DATA__').first().text() || '{}');
 }
 
 interface TransactionJson {
   formattedAmount?: string;
   formattedDate?: string;
-  orderData?: { orderDisplayString?: string }[];
+  orderData?: { orderDisplayString?: string; orderDetailsUrl?: string }[];
   statusInfo?: { amountDetailsStatusType?: string };
   paymentMethodDisplayStringData?: {
     paymentMethodName?: string;
@@ -124,41 +143,112 @@ interface TransactionJson {
   };
 }
 
-function parseTransactionsJson(nextData: string): {
+function parseTransactionJsonList(list: TransactionJson[]): {
   charges: AmazonCharge[];
   credits: AmazonCharge[];
+  skipped: SkippedTransactionRow[];
 } {
   const charges: AmazonCharge[] = [];
   const credits: AmazonCharge[] = [];
-  const list: TransactionJson[] =
-    JSON.parse(nextData)?.props?.pageProps?.state?.transactionResponseState
-      ?.visibleTransactionResponse?.transactionList ?? [];
+  const skipped: SkippedTransactionRow[] = [];
   for (const t of list) {
-    const amount = t.formattedAmount?.match(/\$([\d,]+\.\d{2})/)?.[1];
+    const amount = t.formattedAmount?.match(/\$([\d,]+\.\d{2})/)?.[1] ?? null;
     const dateText = t.formattedDate?.match(LONG_DATE_PATTERN)?.[1];
     const date = dateText ? toIsoDate(dateText) : null;
-    const orderId = t.orderData?.[0]?.orderDisplayString?.match(
-      /((?:D\d{2}|\d{3})-\d{7}-\d{7})/,
-    )?.[1];
-    if (!amount || !date || !orderId) continue;
+    const firstOrder = t.orderData?.[0];
+    const orderId =
+      firstOrder?.orderDisplayString?.match(
+        /((?:D\d{2}|\d{3})-\d{7}-\d{7})/,
+      )?.[1] ??
+      firstOrder?.orderDetailsUrl?.match(
+        /orderID=((?:D\d{2}|\d{3})-\d{7}-\d{7})/i,
+      )?.[1] ??
+      null;
+    if (!amount || !date || !orderId) {
+      skipped.push({
+        date,
+        amount: t.formattedAmount ?? null,
+        orderId,
+        sample: JSON.stringify(t).slice(0, 160),
+      });
+      continue;
+    }
     const card = t.paymentMethodDisplayStringData;
     const digits = card?.paymentMethodNumber?.lastDigits;
-    (t.statusInfo?.amountDetailsStatusType === 'Refund' ? credits : charges).push({
+    const isRefund =
+      t.statusInfo?.amountDetailsStatusType === 'Refund' ||
+      (!!t.formattedAmount &&
+        !t.formattedAmount.trim().startsWith('-') &&
+        t.statusInfo?.amountDetailsStatusType !== 'Charge');
+    (isRefund ? credits : charges).push({
       orderId,
       date,
       amount: parseFloat(amount.replace(/,/g, '')),
       paymentMethod: digits ? `${card?.paymentMethodName ?? 'Card'} ****${digits}` : '',
     });
   }
-  return { charges, credits };
+  return { charges, credits, skipped };
 }
 
-function parseTransactionsMarkup($: CheerioAPI): {
+function parseTransactionsNextData(nextData: string): ParsedTransactionsPage {
+  let root: Record<string, unknown>;
+  try {
+    root = JSON.parse(nextData);
+  } catch {
+    return { charges: [], credits: [], skipped: [], nextCursor: null, traceId: null };
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pageProps = (root as any)?.props?.pageProps;
+  const txState = pageProps?.state?.transactionResponseState;
+  const vtr = txState?.visibleTransactionResponse;
+  const list: TransactionJson[] =
+    vtr?.transactionList ?? vtr?.transactionsList ?? [];
+  const nextCursor: string | null =
+    vtr?.lastEvaluatedKey ??
+    txState?.lastEvaluatedKey ??
+    pageProps?.lastEvaluatedKey ??
+    null;
+  const traceId: string | null =
+    txState?.applicationInstanceTraceId ??
+    pageProps?.applicationInstanceTraceId ??
+    null;
+  const parsed = parseTransactionJsonList(Array.isArray(list) ? list : []);
+  return {
+    ...parsed,
+    nextCursor: typeof nextCursor === 'string' && nextCursor ? nextCursor : null,
+    traceId: typeof traceId === 'string' && traceId ? traceId : null,
+  };
+}
+
+/** Parse one page returned by Amazon's redesigned get-transactions JSON API. */
+export function parseRedesignedTransactionsResponse(body: string): {
   charges: AmazonCharge[];
   credits: AmazonCharge[];
+  skipped: SkippedTransactionRow[];
+  nextCursor: string | null;
 } {
+  let root: Record<string, unknown>;
+  try {
+    root = JSON.parse(body);
+  } catch {
+    return { charges: [], credits: [], skipped: [], nextCursor: null };
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const display = (root as any)?.displayResponse;
+  const list: TransactionJson[] =
+    display?.transactionsList ?? display?.transactionList ?? [];
+  const nextCursor: string | null = display?.lastEvaluatedKey ?? null;
+  const parsed = parseTransactionJsonList(Array.isArray(list) ? list : []);
+  return {
+    ...parsed,
+    nextCursor: typeof nextCursor === 'string' && nextCursor ? nextCursor : null,
+  };
+}
+
+function parseTransactionsMarkup($: CheerioAPI): ParsedTransactionsPage {
   const charges: AmazonCharge[] = [];
   const credits: AmazonCharge[] = [];
+  const skipped: SkippedTransactionRow[] = [];
   let currentDate: string | null = null;
 
   $(
@@ -171,7 +261,7 @@ function parseTransactionsMarkup($: CheerioAPI): {
       return;
     }
 
-    const text = $el.text().replace(/\s+/g, ' ');
+    const text = $el.text().replace(/\s+/g, ' ').trim();
     const amountMatch = text.match(/(-?)\s*\$([\d,]+\.\d{2})/);
     // Amazon order IDs are 3-7-7 digit groups ("D01-…" for digital orders).
     const orderId =
@@ -179,17 +269,27 @@ function parseTransactionsMarkup($: CheerioAPI): {
       $el
         .find('a[href*="orderID="]')
         .attr('href')
-        ?.match(/orderID=((?:D\d{2}|\d{3})-\d{7}-\d{7})/)?.[1];
-    if (!currentDate || !amountMatch || !orderId) return;
+        ?.match(/orderID=((?:D\d{2}|\d{3})-\d{7}-\d{7})/)?.[1] ??
+      null;
+    if (!currentDate || !amountMatch || !orderId) {
+      skipped.push({
+        date: currentDate,
+        amount: amountMatch ? `${amountMatch[1]}$${amountMatch[2]}` : null,
+        orderId,
+        sample: text.slice(0, 160),
+      });
+      return;
+    }
     (amountMatch[1] === '-' ? charges : credits).push({
       orderId,
       date: currentDate,
       amount: parseFloat(amountMatch[2].replace(/,/g, '')),
-      paymentMethod: text.match(/([A-Za-z][A-Za-z ]*\*{3,4}\s?\d{4})/)?.[1] ?? '',
+      paymentMethod:
+        text.match(/([A-Za-z][A-Za-z ]*(?:[*•]{3,4}\s?|ending in )\d{4})/)?.[1] ?? '',
     });
   });
 
-  return { charges, credits };
+  return { charges, credits, skipped, nextCursor: null, traceId: null };
 }
 
 /** Serialize the widget form that drives the transaction page's "Next page"
@@ -275,23 +375,34 @@ export async function fetchAmazonCharges({
 }: FetchChargesOptions): Promise<{
   charges: AmazonCharge[];
   credits: AmazonCharge[];
+  skipped: SkippedTransactionRow[];
   captures: DebugCapture[];
   stop: PagingStop;
 }> {
   const all: AmazonCharge[] = [];
   const allCredits: AmazonCharge[] = [];
+  const allSkipped: SkippedTransactionRow[] = [];
   const captures: DebugCapture[] = [];
   let postBody: string | null = null;
+  let apiCursor: string | null = null;
+  let traceId: string =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : 'amazon-exporter';
   let stop: PagingStop = {
     reason: 'page-cap',
     page: MAX_TRANSACTION_PAGES,
     sinceDate,
   };
-  // Keep the markup of a page paging could not get past, for the debug export.
-  const capture = (fetched: FetchedPage, page: number) =>
+  // Keep the markup/JSON of a page paging could not get past, for the debug export.
+  const capture = (
+    fetched: FetchedPage,
+    page: number,
+    requestedUrl = TRANSACTIONS_URL,
+  ) =>
     captures.push({
       orderId: `(transactions page ${page})`,
-      requestedUrl: TRANSACTIONS_URL,
+      requestedUrl,
       finalUrl: fetched.finalUrl,
       status: fetched.status,
       html: fetched.text.slice(0, 500_000),
@@ -299,6 +410,73 @@ export async function fetchAmazonCharges({
 
   for (let page = 1; page <= MAX_TRANSACTION_PAGES; page++) {
     onProgress?.(`Fetching Amazon transactions page ${page}…`);
+
+    if (apiCursor !== null) {
+      let fetched: FetchedPage;
+      try {
+        fetched = await fetchPage(REDESIGNED_TRANSACTIONS_API, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            type: 'GetTransactions',
+            widgetName: 'ViewTransactions',
+            locale: 'en_US',
+            applicationInstanceTraceId: traceId,
+            requestTraceId:
+              typeof crypto !== 'undefined' && 'randomUUID' in crypto
+                ? crypto.randomUUID()
+                : `${traceId}-${page}`,
+            surfaceInfo: {
+              surfaceType: 'desktop',
+              clientApplicationType: 'browser',
+              surfaceFeatures: [],
+            },
+            transactionsViewRequest: {
+              filtersControls: { includeFilters: true },
+            },
+            exclusiveStartKey: apiCursor,
+          }),
+        });
+      } catch (err) {
+        if (err instanceof AmazonSessionError) throw err;
+        // Graceful fallback when Amazon rejects or changes the internal JSON API.
+        stop = { reason: 'no-next-page', page: page - 1, sinceDate };
+        break;
+      }
+
+      const parsed = parseRedesignedTransactionsResponse(fetched.text);
+      for (const s of parsed.skipped) allSkipped.push({ ...s, page });
+      if (parsed.charges.length === 0 && parsed.credits.length === 0) {
+        capture(fetched, page, REDESIGNED_TRANSACTIONS_API);
+        stop = { reason: 'empty-page', page, sinceDate };
+        break;
+      }
+      all.push(...parsed.charges);
+      allCredits.push(...parsed.credits);
+
+      const pastCutoff = [...parsed.charges, ...parsed.credits].some(
+        (c) => c.date < sinceDate,
+      );
+      if (pastCutoff) {
+        stop = { reason: 'reached-since-date', page, sinceDate };
+        break;
+      }
+      if (all.length >= limit) {
+        stop = { reason: 'order-limit', page, sinceDate };
+        break;
+      }
+      apiCursor = parsed.nextCursor;
+      if (!apiCursor) {
+        capture(fetched, page, REDESIGNED_TRANSACTIONS_API);
+        stop = { reason: 'no-next-page', page, sinceDate };
+        break;
+      }
+      continue;
+    }
+
     const fetched = await fetchPage(
       TRANSACTIONS_URL,
       postBody === null
@@ -313,6 +491,7 @@ export async function fetchAmazonCharges({
     validateSession($);
 
     const parsed = parseTransactionsPage($);
+    for (const s of parsed.skipped) allSkipped.push({ ...s, page });
     if (parsed.charges.length === 0 && parsed.credits.length === 0) {
       capture(fetched, page);
       stop = { reason: 'empty-page', page, sinceDate };
@@ -333,25 +512,30 @@ export async function fetchAmazonCharges({
       break;
     }
     postBody = buildNextPageBody($);
-    if (!postBody) {
-      capture(fetched, page);
-      stop = { reason: 'no-next-page', page, sinceDate };
-      break;
+    if (postBody) continue;
+    if (parsed.nextCursor) {
+      apiCursor = parsed.nextCursor;
+      if (parsed.traceId) traceId = parsed.traceId;
+      continue;
     }
+    capture(fetched, page);
+    stop = { reason: 'no-next-page', page, sinceDate };
+    break;
   }
 
   const inWindow = (c: AmazonCharge) =>
     c.date >= sinceDate && (!untilDate || c.date <= untilDate);
   const charges = all.filter(inWindow).slice(0, limit);
   const credits = allCredits.filter(inWindow);
-  return { charges, credits, captures, stop };
+  return { charges, credits, skipped: allSkipped, captures, stop };
 }
 
 // --- Order invoice (item names for the memo) ---
 
 /** Parse the invoice / Order Details page into a structured order. Handles
- * both the modern data-component page and the legacy print invoice. Returns
- * null when any required field can't be confidently extracted. */
+ * the modern data-component page, the Fresh / Whole Foods print page, and the
+ * legacy print invoice. Returns null when any required field can't be
+ * confidently extracted. */
 export function parseInvoice(html: string, orderId: string): AmazonOrder | null {
   const $ = load(html);
   const text = $('body').text().replace(/\s+/g, ' ');
@@ -362,7 +546,7 @@ export function parseInvoice(html: string, orderId: string): AmazonOrder | null 
     .match(LONG_DATE_PATTERN)?.[1];
   if (!dateText) {
     dateText = text.match(
-      new RegExp(`Order [Pp]laced:?\\s*${LONG_DATE_PATTERN.source}`),
+      new RegExp(`Order(?:ed| [Pp]laced:?)\\s*${LONG_DATE_PATTERN.source}`),
     )?.[1];
   }
   if (!dateText) return null;
@@ -397,6 +581,25 @@ export function parseInvoice(html: string, orderId: string): AmazonOrder | null 
       titles.length === prices.length ? parsePrice($(prices[i]).text()) : null,
     ),
   );
+  // Fresh / Whole Foods print page: one grid row per item, the product link in
+  // one cell and the line total in the last cell holding only a dollar amount.
+  // Weighed items add a note cell after the total, and their per-pound price
+  // cell holds more than the amount, so neither is mistaken for the total.
+  if (items.length === 0) {
+    $('[id$="-item-grid-row"]').each((_, el) => {
+      const $row = $(el);
+      const lineTotal = $row
+        .find('[role="gridcell"]')
+        .map((_, cell) => $(cell).text().trim())
+        .get()
+        .filter((t) => /^\$[\d,]+\.\d{2}$/.test(t))
+        .pop();
+      pushItem(
+        $row.find('a[href*="/gp/product/"]').first().text(),
+        lineTotal ? parsePrice(lineTotal) : null,
+      );
+    });
+  }
   // Legacy print page: italicized titles in the Items Ordered table, price in
   // the row's last cell.
   if (items.length === 0) {

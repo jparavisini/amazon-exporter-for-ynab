@@ -4,12 +4,14 @@ import type {
   DebugCapture,
   PagingStop,
   ScanCounts,
+  SkippedTransactionRow,
 } from './amazon';
 
 /** Snapshot of both sides of the matching input, for debug export. */
 export interface ScanDebug {
   charges: AmazonCharge[];
   credits: AmazonCharge[];
+  skipped: SkippedTransactionRow[];
   candidates: {
     id: string;
     date: string;

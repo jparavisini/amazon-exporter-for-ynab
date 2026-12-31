@@ -144,13 +144,13 @@ function renderSettings(): HTMLElement {
   const limitInput = el('input', {
     type: 'number',
     min: '1',
-    max: '200',
+    max: '1000',
     value: String(settings.orderLimit),
   });
   limitInput.addEventListener('change', async () => {
     const n = parseInt(limitInput.value, 10);
     if (Number.isFinite(n) && n > 0) {
-      settings.orderLimit = Math.min(n, 200);
+      settings.orderLimit = Math.min(n, 1000);
       await saveSettings(settings);
     }
   });

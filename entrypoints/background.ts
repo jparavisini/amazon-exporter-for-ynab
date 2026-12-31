@@ -8,6 +8,7 @@ import {
   buildRefundMemo,
   buildSplits,
   findOriginalTransaction,
+  isDigitalOrder,
   matchCharges,
   matchRefunds,
   type MatchProposal,
@@ -65,7 +66,7 @@ async function runScan(): Promise<void> {
       : new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
     const untilDate = settings.year ? `${settings.year}-12-31` : undefined;
 
-    const { charges, credits, captures, stop } = await fetchAmazonCharges({
+    const { charges, credits, skipped, captures, stop } = await fetchAmazonCharges({
       sinceDate,
       untilDate,
       limit: settings.orderLimit,
@@ -89,6 +90,7 @@ async function runScan(): Promise<void> {
     const scanDebug = {
       charges,
       credits,
+      skipped,
       candidates: transactions
         .filter((t) => /amazon|amzn/i.test(t.payee_name ?? ''))
         .map((t) => ({
@@ -100,15 +102,27 @@ async function runScan(): Promise<void> {
         })),
     };
 
-    const matches = matchCharges(charges, transactions, settings.maxDays);
-    const refundMatches = matchRefunds(credits, transactions, settings.maxDays);
-    const nonDigital = matches.filter((m) => !m.charge.orderId.startsWith('D0'));
-    const refundsNonDigital = refundMatches.filter(
-      (m) => !m.charge.orderId.startsWith('D0'),
+    // Match physical orders first so digital orders (which we skip) never steal
+    // a YNAB transaction from a physical charge of the same amount.
+    const physicalCharges = charges.filter((c) => !isDigitalOrder(c.orderId));
+    const digitalCharges = charges.filter((c) => isDigitalOrder(c.orderId));
+    const physicalCredits = credits.filter((c) => !isDigitalOrder(c.orderId));
+    const digitalCredits = credits.filter((c) => isDigitalOrder(c.orderId));
+
+    const nonDigital = matchCharges(physicalCharges, transactions, settings.maxDays);
+    const refundsNonDigital = matchRefunds(
+      physicalCredits,
+      transactions,
+      settings.maxDays,
     );
+    const claimedIds = new Set([
+      ...nonDigital.map((m) => m.txn.id),
+      ...refundsNonDigital.map((m) => m.txn.id),
+    ]);
+    const remainingTxns = transactions.filter((t) => !claimedIds.has(t.id));
     const digitalSkipped =
-      matches.length - nonDigital.length +
-      (refundMatches.length - refundsNonDigital.length);
+      matchCharges(digitalCharges, remainingTxns, settings.maxDays).length +
+      matchRefunds(digitalCredits, remainingTxns, settings.maxDays).length;
 
     const { orders, captures: invoiceCaptures } = await fetchOrderDetails(
       [...nonDigital, ...refundsNonDigital].map((m) => m.charge.orderId),

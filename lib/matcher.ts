@@ -100,11 +100,16 @@ function daysBetween(a: string, b: string): number {
   return (new Date(b).getTime() - new Date(a).getTime()) / 86_400_000;
 }
 
+export function isDigitalOrder(orderId: string): boolean {
+  return /^D\d{2}-/i.test(orderId);
+}
+
 /**
  * One-to-one matching of Amazon amounts to YNAB transactions by exact amount
  * within a date window. Transactions that already have a memo are left
- * alone. Ambiguity resolves to the closest date; each transaction is claimed
- * once. `sign` selects outflows (-1, charges) or inflows (1, refunds).
+ * alone. Pairs are selected globally by smallest date distance so an earlier
+ * charge cannot steal a same-day match from a later one. `sign` selects
+ * outflows (-1, charges) or inflows (1, refunds).
  */
 function matchByAmount(
   entries: AmazonCharge[],
@@ -119,31 +124,53 @@ function matchByAmount(
       !t.memo?.trim(),
   );
 
-  const claimed = new Set<string>();
-  const matches: ChargeMatch[] = [];
-
-  for (const entry of [...entries].sort((a, b) =>
-    a.date.localeCompare(b.date),
-  )) {
-    const wantAmount = sign * Math.round(entry.amount * 1000);
-    const found = candidates
-      .filter((t) => {
-        if (claimed.has(t.id) || t.amount !== wantAmount) return false;
-        const diff = daysBetween(entry.date, t.date);
-        return diff >= -1 && diff <= maxDaysAfter;
-      })
-      .sort(
-        (a, b) =>
-          Math.abs(daysBetween(entry.date, a.date)) -
-          Math.abs(daysBetween(entry.date, b.date)),
-      );
-
-    const txn = found[0];
-    if (!txn) continue;
-    claimed.add(txn.id);
-    matches.push({ charge: entry, txn });
+  interface CandidatePair {
+    entryIndex: number;
+    entry: AmazonCharge;
+    txn: YnabTransaction;
+    absDiff: number;
+    diff: number;
   }
 
+  const pairs: CandidatePair[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const wantAmount = sign * Math.round(entry.amount * 1000);
+    for (const txn of candidates) {
+      if (txn.amount !== wantAmount) continue;
+      const diff = daysBetween(entry.date, txn.date);
+      if (diff >= -1 && diff <= maxDaysAfter) {
+        pairs.push({
+          entryIndex: i,
+          entry,
+          txn,
+          absDiff: Math.abs(diff),
+          diff,
+        });
+      }
+    }
+  }
+
+  pairs.sort(
+    (a, b) =>
+      a.absDiff - b.absDiff ||
+      (a.diff >= 0 ? 0 : 1) - (b.diff >= 0 ? 0 : 1) ||
+      a.entry.date.localeCompare(b.entry.date) ||
+      a.txn.date.localeCompare(b.txn.date),
+  );
+
+  const claimedEntries = new Set<number>();
+  const claimedTxns = new Set<string>();
+  const matches: ChargeMatch[] = [];
+
+  for (const p of pairs) {
+    if (claimedEntries.has(p.entryIndex) || claimedTxns.has(p.txn.id)) continue;
+    claimedEntries.add(p.entryIndex);
+    claimedTxns.add(p.txn.id);
+    matches.push({ charge: p.entry, txn: p.txn });
+  }
+
+  matches.sort((a, b) => a.charge.date.localeCompare(b.charge.date));
   return matches;
 }
 

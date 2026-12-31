@@ -6,6 +6,7 @@ import {
   buildNextPageBody,
   describePagingStop,
   fetchAmazonCharges,
+  MAX_TRANSACTION_PAGES,
   parseInvoice,
   parseTransactionsPage,
 } from '../lib/amazon';
@@ -14,6 +15,7 @@ import {
   buildRefundMemo,
   buildSplits,
   findOriginalTransaction,
+  isDigitalOrder,
   matchCharges,
   matchRefunds,
 } from '../lib/matcher';
@@ -196,11 +198,147 @@ const capped = await scanPages([pagingFixture('June 28, 2026', true)], 1000);
 check(
   'page cap is a warning',
   capped.stop.reason === 'page-cap' &&
-    capped.stop.page === 25 &&
+    capped.stop.page === MAX_TRANSACTION_PAGES &&
     capped.captures.length === 0 &&
     !describePagingStop(capped.stop).complete,
   capped.stop,
 );
+
+// --- redesigned Transactions page: __NEXT_DATA__ + cursor pagination (Issue #10) ---
+
+const redesignedPage1Html = `
+<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+  props: {
+    pageProps: {
+      state: {
+        transactionResponseState: {
+          applicationInstanceTraceId: 'trace-abc',
+          visibleTransactionResponse: {
+            lastEvaluatedKey: 'cursor-page-2',
+            transactionList: [
+              {
+                formattedAmount: '-$48.34',
+                formattedDate: 'June 28, 2026',
+                orderData: [{ orderDisplayString: 'Order #114-3379548-8413005' }],
+                statusInfo: { amountDetailsStatusType: 'Charge' },
+                paymentMethodDisplayStringData: {
+                  paymentMethodName: 'Prime Visa',
+                  paymentMethodNumber: { lastDigits: '5180' },
+                },
+              },
+              {
+                formattedAmount: '-$12.00',
+                formattedDate: 'June 27, 2026',
+                orderData: [], // missing orderId -> recorded in skipped
+                statusInfo: { amountDetailsStatusType: 'Charge' },
+              },
+            ],
+          },
+        },
+      },
+    },
+  },
+})}</script></body></html>`;
+
+const redesignedPage2Json = JSON.stringify({
+  type: 'GetTransactions',
+  responseCode: 'success',
+  displayResponse: {
+    lastEvaluatedKey: 'cursor-page-3',
+    transactionsList: [
+      {
+        formattedAmount: '+$15.00',
+        formattedDate: 'June 20, 2026',
+        orderData: [{ orderDisplayString: 'Order #114-4444444-4444444' }],
+        statusInfo: { amountDetailsStatusType: 'Refund' },
+        paymentMethodDisplayStringData: {
+          paymentMethodName: 'Prime Visa',
+          paymentMethodNumber: { lastDigits: '5180' },
+        },
+      },
+    ],
+  },
+});
+
+const redesignedPage3Json = JSON.stringify({
+  type: 'GetTransactions',
+  responseCode: 'success',
+  displayResponse: {
+    lastEvaluatedKey: null,
+    transactionsList: [
+      {
+        formattedAmount: '-$9.99',
+        formattedDate: 'May 15, 2026',
+        orderData: [{ orderDisplayString: 'Order #114-5555555-5555555' }],
+        statusInfo: { amountDetailsStatusType: 'Charge' },
+      },
+    ],
+  },
+});
+
+{
+  const realFetch = globalThis.fetch;
+  const requests: { url: string; body?: string }[] = [];
+  const responses = [redesignedPage1Html, redesignedPage2Json, redesignedPage3Json];
+  let idx = 0;
+  globalThis.fetch = async (input, init) => {
+    requests.push({
+      url: String(input),
+      body: typeof init?.body === 'string' ? init.body : undefined,
+    });
+    return new Response(responses[Math.min(idx++, responses.length - 1)], {
+      status: 200,
+    });
+  };
+  try {
+    const res = await fetchAmazonCharges({ sinceDate: '2026-06-01', limit: 50 });
+    check(
+      'redesigned page paginates past page 1 via cursor API',
+      res.charges.length === 1 &&
+        res.credits.length === 1 &&
+        res.stop.reason === 'reached-since-date' &&
+        res.stop.page === 3,
+      res,
+    );
+    check(
+      'redesigned cursor POST sends exclusiveStartKey and traceId',
+      requests[1]?.url.includes('/get-transactions') &&
+        (requests[1]?.body ?? '').includes('"exclusiveStartKey":"cursor-page-2"') &&
+        (requests[1]?.body ?? '').includes('"applicationInstanceTraceId":"trace-abc"'),
+      requests[1],
+    );
+    check(
+      'unparseable transaction row is recorded in skipped',
+      res.skipped.length === 1 && res.skipped[0]?.page === 1 && res.skipped[0]?.orderId === null,
+      res.skipped,
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+{
+  // Graceful fallback if Amazon rejects the internal JSON cursor endpoint
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    if (calls === 1) return new Response(redesignedPage1Html, { status: 200 });
+    return new Response('unavailable', { status: 500 });
+  };
+  try {
+    const res = await fetchAmazonCharges({ sinceDate: '2026-06-01', limit: 50 });
+    check(
+      'redesigned cursor API error falls back gracefully and keeps page 1 charges',
+      res.charges.length === 1 &&
+        res.stop.reason === 'no-next-page' &&
+        res.stop.page === 1,
+      res,
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
 
 // --- parseInvoice: legacy print page ---
 
@@ -386,6 +524,24 @@ check(
 const dupCharges = [charge('X', '2026-06-12', 10), charge('Y', '2026-06-12', 10)];
 const oneTxn = [txn('t9', '2026-06-13', -10000, 'Amazon.com')];
 check('one-to-one claiming', matchCharges(dupCharges, oneTxn).length === 1);
+
+// closer date wins globally: an earlier +4d charge must not steal a 0d match
+const closeTestCharges = [
+  charge('111-1111111-0000001', '2026-11-25', 9.62),
+  charge('111-8347261-7199466', '2026-11-29', 9.62),
+];
+const closeTestTxns = [txn('t_nov29', '2026-11-29', -9620, 'Amazon')];
+const closeMatches = matchCharges(closeTestCharges, closeTestTxns);
+check(
+  'same-day charge beats earlier charge within window',
+  closeMatches.length === 1 &&
+    closeMatches[0].charge.orderId === '111-8347261-7199466',
+  closeMatches,
+);
+check(
+  'digital order detector identifies D01 and skips physical',
+  isDigitalOrder('D01-7533539-9581062') && !isDigitalOrder('111-8347261-7199466'),
+);
 
 const longMemo = buildMemo(
   Array.from({ length: 60 }, (_, i) => `Item number ${i} with a long name`),

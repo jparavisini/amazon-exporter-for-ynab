@@ -180,6 +180,8 @@ export function findOriginalTransaction(
   const byAmount = outflows
     .filter((t) => {
       if (t.amount !== wantAmount) return false;
+      // The exact memo match above failed. A different order tag rules this charge out.
+      if (/\[(?:D\d{2}|\d{3})-\d{7}-\d{7}\]\s*$/i.test(t.memo ?? '')) return false;
       if (!AMAZON_PAYEE_PATTERN.test(t.payee_name ?? '')) return false;
       const diff = daysBetween(order.date, t.date);
       return diff >= -1 && diff <= maxDaysAfterCharge;

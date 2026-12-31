@@ -210,11 +210,17 @@ const redesignedPage1Html = `
 <html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
   props: {
     pageProps: {
+      token: 'upx-jwt-token',
+      slateToken: 'slate-token-xyz',
+      request: {
+        applicationInstanceTraceId: 'trace-abc',
+        locale: 'en_US',
+      },
       state: {
         transactionResponseState: {
-          applicationInstanceTraceId: 'trace-abc',
+          hasMore: true,
+          lastEvaluatedPageKey: 'cursor-page-2',
           visibleTransactionResponse: {
-            lastEvaluatedKey: 'cursor-page-2',
             transactionList: [
               {
                 formattedAmount: '-$48.34',
@@ -222,8 +228,7 @@ const redesignedPage1Html = `
                 orderData: [{ orderDisplayString: 'Order #114-3379548-8413005' }],
                 statusInfo: { amountDetailsStatusType: 'Charge' },
                 paymentMethodDisplayStringData: {
-                  paymentMethodName: 'Prime Visa',
-                  paymentMethodNumber: { lastDigits: '5180' },
+                  paymentMethodName: 'Prime Visa •••• 5180',
                 },
               },
               {
@@ -278,13 +283,14 @@ const redesignedPage3Json = JSON.stringify({
 
 {
   const realFetch = globalThis.fetch;
-  const requests: { url: string; body?: string }[] = [];
+  const requests: { url: string; body?: string; headers?: Record<string, string> }[] = [];
   const responses = [redesignedPage1Html, redesignedPage2Json, redesignedPage3Json];
   let idx = 0;
   globalThis.fetch = async (input, init) => {
     requests.push({
       url: String(input),
       body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: init?.headers as Record<string, string> | undefined,
     });
     return new Response(responses[Math.min(idx++, responses.length - 1)], {
       status: 200,
@@ -295,16 +301,19 @@ const redesignedPage3Json = JSON.stringify({
     check(
       'redesigned page paginates past page 1 via cursor API',
       res.charges.length === 1 &&
+        res.charges[0]?.paymentMethod === 'Prime Visa •••• 5180' &&
         res.credits.length === 1 &&
         res.stop.reason === 'reached-since-date' &&
         res.stop.page === 3,
       res,
     );
     check(
-      'redesigned cursor POST sends exclusiveStartKey and traceId',
+      'redesigned cursor POST sends exclusiveStartKey, traceId, and UPX tokens',
       requests[1]?.url.includes('/get-transactions') &&
         (requests[1]?.body ?? '').includes('"exclusiveStartKey":"cursor-page-2"') &&
-        (requests[1]?.body ?? '').includes('"applicationInstanceTraceId":"trace-abc"'),
+        (requests[1]?.body ?? '').includes('"applicationInstanceTraceId":"trace-abc"') &&
+        requests[1]?.headers?.['x-amzn-upx-token'] === 'upx-jwt-token' &&
+        requests[1]?.headers?.['x-upx-slate-token'] === 'slate-token-xyz',
       requests[1],
     );
     check(
@@ -318,18 +327,18 @@ const redesignedPage3Json = JSON.stringify({
 }
 
 {
-  // Graceful fallback if Amazon rejects the internal JSON cursor endpoint
+  // Graceful fallback if Amazon rejects the internal JSON cursor endpoint (even 401)
   const realFetch = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = async () => {
     calls++;
     if (calls === 1) return new Response(redesignedPage1Html, { status: 200 });
-    return new Response('unavailable', { status: 500 });
+    return new Response('{"message":"Unauthorized!"}', { status: 401 });
   };
   try {
     const res = await fetchAmazonCharges({ sinceDate: '2026-06-01', limit: 50 });
     check(
-      'redesigned cursor API error falls back gracefully and keeps page 1 charges',
+      'redesigned cursor API 401 falls back gracefully and keeps page 1 charges',
       res.charges.length === 1 &&
         res.stop.reason === 'no-next-page' &&
         res.stop.page === 1,

@@ -121,6 +121,10 @@ export interface ParsedTransactionsPage {
   nextCursor: string | null;
   /** Trace ID embedded in __NEXT_DATA__ when present */
   traceId: string | null;
+  /** UPX auth tokens and locale embedded in __NEXT_DATA__ for cursor API calls */
+  upxToken: string | null;
+  slateToken: string | null;
+  locale: string | null;
 }
 
 /** Amazon serves two Transactions pages, chosen per account. The classic one
@@ -184,7 +188,9 @@ function parseTransactionJsonList(list: TransactionJson[]): {
       orderId,
       date,
       amount: parseFloat(amount.replace(/,/g, '')),
-      paymentMethod: digits ? `${card?.paymentMethodName ?? 'Card'} ****${digits}` : '',
+      paymentMethod: digits
+        ? `${card?.paymentMethodName ?? 'Card'} ****${digits}`
+        : (card?.paymentMethodName ?? ''),
     });
   }
   return { charges, credits, skipped };
@@ -195,7 +201,16 @@ function parseTransactionsNextData(nextData: string): ParsedTransactionsPage {
   try {
     root = JSON.parse(nextData);
   } catch {
-    return { charges: [], credits: [], skipped: [], nextCursor: null, traceId: null };
+    return {
+      charges: [],
+      credits: [],
+      skipped: [],
+      nextCursor: null,
+      traceId: null,
+      upxToken: null,
+      slateToken: null,
+      locale: null,
+    };
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const pageProps = (root as any)?.props?.pageProps;
@@ -204,19 +219,27 @@ function parseTransactionsNextData(nextData: string): ParsedTransactionsPage {
   const list: TransactionJson[] =
     vtr?.transactionList ?? vtr?.transactionsList ?? [];
   const nextCursor: string | null =
+    txState?.lastEvaluatedPageKey ??
     vtr?.lastEvaluatedKey ??
     txState?.lastEvaluatedKey ??
     pageProps?.lastEvaluatedKey ??
     null;
   const traceId: string | null =
+    pageProps?.request?.applicationInstanceTraceId ??
     txState?.applicationInstanceTraceId ??
     pageProps?.applicationInstanceTraceId ??
     null;
+  const upxToken: string | null = pageProps?.token ?? null;
+  const slateToken: string | null = pageProps?.slateToken ?? null;
+  const locale: string | null = pageProps?.request?.locale ?? null;
   const parsed = parseTransactionJsonList(Array.isArray(list) ? list : []);
   return {
     ...parsed,
     nextCursor: typeof nextCursor === 'string' && nextCursor ? nextCursor : null,
     traceId: typeof traceId === 'string' && traceId ? traceId : null,
+    upxToken: typeof upxToken === 'string' && upxToken ? upxToken : null,
+    slateToken: typeof slateToken === 'string' && slateToken ? slateToken : null,
+    locale: typeof locale === 'string' && locale ? locale : null,
   };
 }
 
@@ -289,7 +312,16 @@ function parseTransactionsMarkup($: CheerioAPI): ParsedTransactionsPage {
     });
   });
 
-  return { charges, credits, skipped, nextCursor: null, traceId: null };
+  return {
+    charges,
+    credits,
+    skipped,
+    nextCursor: null,
+    traceId: null,
+    upxToken: null,
+    slateToken: null,
+    locale: null,
+  };
 }
 
 /** Serialize the widget form that drives the transaction page's "Next page"
@@ -385,6 +417,9 @@ export async function fetchAmazonCharges({
   const captures: DebugCapture[] = [];
   let postBody: string | null = null;
   let apiCursor: string | null = null;
+  let upxToken: string | null = null;
+  let slateToken: string | null = null;
+  let locale = 'en_US';
   let traceId: string =
     typeof crypto !== 'undefined' && 'randomUUID' in crypto
       ? crypto.randomUUID()
@@ -414,16 +449,19 @@ export async function fetchAmazonCharges({
     if (apiCursor !== null) {
       let fetched: FetchedPage;
       try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        };
+        if (upxToken) headers['x-amzn-upx-token'] = upxToken;
+        if (slateToken) headers['x-upx-slate-token'] = slateToken;
         fetched = await fetchPage(REDESIGNED_TRANSACTIONS_API, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
+          headers,
           body: JSON.stringify({
             type: 'GetTransactions',
             widgetName: 'ViewTransactions',
-            locale: 'en_US',
+            locale,
             applicationInstanceTraceId: traceId,
             requestTraceId:
               typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -440,9 +478,10 @@ export async function fetchAmazonCharges({
             exclusiveStartKey: apiCursor,
           }),
         });
-      } catch (err) {
-        if (err instanceof AmazonSessionError) throw err;
-        // Graceful fallback when Amazon rejects or changes the internal JSON API.
+      } catch {
+        // Page 1 already verified the Amazon login session; if the internal
+        // cursor endpoint rejects or changes (including 401/403), keep what we
+        // already read instead of aborting the whole scan.
         stop = { reason: 'no-next-page', page: page - 1, sinceDate };
         break;
       }
@@ -516,6 +555,9 @@ export async function fetchAmazonCharges({
     if (parsed.nextCursor) {
       apiCursor = parsed.nextCursor;
       if (parsed.traceId) traceId = parsed.traceId;
+      if (parsed.upxToken) upxToken = parsed.upxToken;
+      if (parsed.slateToken) slateToken = parsed.slateToken;
+      if (parsed.locale) locale = parsed.locale;
       continue;
     }
     capture(fetched, page);
